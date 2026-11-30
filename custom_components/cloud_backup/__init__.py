@@ -7,6 +7,7 @@ from contextlib import suppress
 import voluptuous as vol
 
 from homeassistant.components.backup.const import DATA_MANAGER
+from homeassistant.components.persistent_notification import async_create as pn_create
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -20,6 +21,7 @@ from .const import (
     DATA_BACKUP_AGENT_LISTENERS,
     DOMAIN,
 )
+from .panel import DATA_PANEL, async_setup_panel, async_unload_panel
 from .qiniu import Qiniu
 
 # cloud_backup.create 服务：是否上传后删除本地备份
@@ -40,6 +42,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             DOMAIN, "create", _async_create_service, schema=CREATE_SCHEMA
         )
 
+    # 注册侧边栏「云备份」面板（仅注册一次）
+    if DATA_PANEL not in hass.data:
+        await async_setup_panel(hass)
+
     entry.async_on_unload(
         entry.add_update_listener(_async_update_listener)
     )
@@ -52,6 +58,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         listener()
     if hass.services.has_service(DOMAIN, "create"):
         hass.services.async_remove(DOMAIN, "create")
+    # 所有配置条目都已卸载时，移除侧边栏面板
+    if not hass.config_entries.async_loaded_entries(DOMAIN):
+        await async_unload_panel(hass)
     return True
 
 
@@ -108,6 +117,13 @@ async def _async_create_service(call) -> dict:
         data[CONF_BUCKET_NAME],
     )
     await hass.async_add_executor_job(qn.upload, str(local_path))
+
+    pn_create(
+        hass,
+        f"备份已完成，文件已成功上传到七牛云（{data[CONF_BUCKET_NAME]}）。",
+        title="云备份成功",
+        notification_id=f"{DOMAIN}.{slug}",
+    )
 
     if delete_local:
         await local_agent.async_delete_backup(slug)

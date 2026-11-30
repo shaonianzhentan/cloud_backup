@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import suppress
@@ -16,6 +17,9 @@ from homeassistant.components.backup import (
     BackupAgentError,
 )
 from homeassistant.components.backup.const import DATA_MANAGER
+from homeassistant.components.persistent_notification import (
+    async_create as pn_create,
+)
 from homeassistant.core import HomeAssistant, callback
 
 from .const import (
@@ -29,7 +33,7 @@ from .const import (
 )
 from .qiniu import Qiniu
 
-LOGGER = getLogger(__package__)
+LOGGER = logging.getLogger(__package__)
 
 # chunk 大小，用于流式读写
 _CHUNK_SIZE = 1024 * 1024
@@ -112,6 +116,13 @@ class QiniuBackupAgent(BackupAgent):
             with suppress(OSError):
                 tmp_path.unlink()
 
+        pn_create(
+            self._hass,
+            f"备份「{backup.name}」已完成，文件已成功上传到七牛云。",
+            title="云备份成功",
+            notification_id=f"{DOMAIN}.{backup.backup_id}",
+        )
+
         if self._delete_local:
             # 上传完成后异步删除本地副本，避免阻塞上传回调
             self._hass.async_create_task(self._delete_local_backup(backup.backup_id))
@@ -128,13 +139,28 @@ class QiniuBackupAgent(BackupAgent):
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("删除本地备份失败 (%s): %s", backup_id, err)
 
+    async def _resolve_key(self, backup_id: str) -> str | None:
+        """由 backup_id 反查七牛云上的真实对象 key。
+
+        上传时 key 带 ``HomeAssistant/<UUID>/<版本>/<日期>_`` 前缀，
+        而 HA 传入的 backup_id 是元数据里的 slug，不能直接当 key 用。
+        """
+        keys = await self._hass.async_add_executor_job(self._qiniu.list_keys)
+        for key in keys:
+            if key == backup_id or key.endswith(backup_id + ".tar"):
+                return key
+        return None
+
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
         """从七牛云删除备份（同时删除元数据对象）。"""
+        key = await self._resolve_key(backup_id)
+        if key is None:
+            raise BackupAgentError(f"云端未找到备份: {backup_id}")
 
         def _delete() -> None:
-            self._qiniu.delete(backup_id)
+            self._qiniu.delete(key)
             with suppress(Exception):
-                self._qiniu.delete(backup_id + ".meta")
+                self._qiniu.delete(key + ".meta")
 
         await self._hass.async_add_executor_job(_delete)
 
@@ -185,11 +211,14 @@ class QiniuBackupAgent(BackupAgent):
         self, backup_id: str, **kwargs: Any
     ) -> AsyncIterator[bytes]:
         """从七牛云下载备份并以字节流返回。"""
+        key = await self._resolve_key(backup_id)
+        if key is None:
+            raise BackupAgentError(f"云端未找到备份: {backup_id}")
         with NamedTemporaryFile(suffix=".tar", delete=False) as tmp:
             tmp_path = Path(tmp.name)
         try:
             await self._hass.async_add_executor_job(
-                self._qiniu.download, backup_id, str(tmp_path)
+                self._qiniu.download, key, str(tmp_path)
             )
             with open(tmp_path, "rb") as fh:
                 while True:

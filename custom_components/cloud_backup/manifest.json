@@ -9,7 +9,10 @@
   "requirements": [
     "qiniu>=7.7.0"
   ],
-  "dependencies": [],
+  "dependencies": [
+    "http",
+    "frontend"
+  ],
   "codeowners": [
     "@shaonianzhentan"
   ]

@@ -485,8 +485,11 @@ class CloudBackupCleanupView(_BaseView):
 def _register_extra_module(hass: HomeAssistant, url: str) -> None:
     """兼容不同 HA 版本的 extra module 注册接口。"""
     register = getattr(frontend, "async_register_extra_module_url", None) or getattr(
-        frontend, "add_extra_module_url"
+        frontend, "add_extra_module_url", None
     )
+    if register is None:
+        LOGGER.error("当前 HA 版本不支持 extra module 注册，面板 JS 无法注入")
+        return
     register(hass, url)
 
 
@@ -494,7 +497,9 @@ def _unregister_extra_module(hass: HomeAssistant, url: str) -> None:
     """兼容不同 HA 版本的 extra module 注销接口。"""
     unregister = getattr(
         frontend, "async_remove_extra_module_url", None
-    ) or getattr(frontend, "remove_extra_module_url")
+    ) or getattr(frontend, "remove_extra_module_url", None)
+    if unregister is None:
+        return
     unregister(hass, url)
 
 

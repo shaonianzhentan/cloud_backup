@@ -539,7 +539,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         module_url=PANEL_JS_URL,
         require_admin=True,
         sidebar_title="云备份",
-        sidebar_icon="mdi:cloud-upload-outline",
+        sidebar_icon="mdi:cloud-clock",
     )
     LOGGER.info("侧边栏「云备份」面板已注册")
 

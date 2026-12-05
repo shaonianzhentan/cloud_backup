@@ -47,6 +47,15 @@
 - `translations/en.json` 删除 `options` 段与 `config.step.init`；`services.yaml` 重写 `delete` 字段说明（只由本次调用决定，默认 false）。
 - README 的「配置项：上传后删除本地备份」改为「关于『上传后删除本地备份』」，说明集成没有选项流程、删除只由服务参数控制；HA 原生备份页上传不会删除本地副本。
 
+### 2026.12.5.5 更换品牌图标与 logo
+
+- 重做 `brand/` 全套品牌图，替换原来的纯色蓝底云图标（边缘锯齿、造型扁平）：
+  - 新标志 = 一个圆角描边的云朵轮廓 + 云内一个时钟圆盘，语义对应「云端定时备份 / 历史快照」，扁平几何风、粗细统一，蓝→青渐变（`#1E7CF2 → #18BCF2`）。
+  - `icon.png`(256×256)、`icon@2x.png`(512×512)、`dark_icon.png`(256×256)、`dark_icon@2x.png`(512×512)，全部透明底、四周留白一致，24px 小尺寸仍可辨。
+  - 新增横版 `logo.png`(512×200)、`logo@2x.png`(1024×400)、`dark_logo.png`(512×200)、`dark_logo@2x.png`(1024×400)：左侧标志 + 「云备份」中文标准字（微软雅黑 Bold），浅色版文字 `#12324D`、深色版文字 `#EAF7FF`。
+- 侧边栏图标由 `mdi:cloud-upload-outline` 改为 `mdi:cloud-clock`，传感器实体图标改为同一枚 `mdi:cloud-clock`，与新标志语义一致（均为 HA 2026.11 前端已内置的 MDI 图标，已核对存在）。
+- 旧品牌图备份到 `_backup_2026-12-05/brand_old/`（已被 .gitignore 忽略，仅本地）。
+
 ### 验证
 
 - `python -m py_compile` 全模块通过；`translations/en.json` JSON 解析通过；`panel.js`（Node 22）`node --check` 通过。

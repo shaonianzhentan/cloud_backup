@@ -113,7 +113,7 @@ class CloudBackupSensor(CoordinatorEntity[dict[str, Any]], SensorEntity):
     """云备份状态（单一实体，细节走属性）。"""
 
     _attr_device_class = SensorDeviceClass.TIMESTAMP
-    _attr_icon = "mdi:cloud-upload-outline"
+    _attr_icon = "mdi:cloud-clock"
     _attr_name = "云备份"
     _attr_should_poll = False
 

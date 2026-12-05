@@ -14,7 +14,9 @@
 
 ### 说明
 
-- HA 的自定义面板（`panel_custom` + `module_url`）运行在 iframe 内，无法直接渲染 HA 的 `app-header`，也不再接收 HA 顶栏；因此采用 HA 官方推荐的「面板自绘 app bar + `hass-toggle-menu`」方案，视觉与交互对齐原生面板。
+- 渲染方式核实（HA 2026.11.3）：`panel_custom.async_register_panel(module_url=...)` 的 `embed_iframe` 默认为 `False`，前端 `ha-panel-custom._createPanel()` 在 `!embed_iframe` 分支里直接 `document.createElement("<webcomponent_name>")` 并 append 到主窗口，**不走 iframe**；只有显式 `embed_iframe=True`（旧 js_url 模式）才包 iframe 并注入 `customPanelJS`。所以本面板是主窗口内的真 Web Component，主题变量与事件冒泡均与 HA 同域。
+- 但 HA 的 `app-header` 是各内建面板（lovelace / config / history）自己渲染的，自定义面板不在该体系内，拿不到也借不到原生顶栏；因此采用「面板自绘同规格 app bar + 菜单按钮派发 `hass-toggle-menu`」的方案，视觉与交互对齐原生面板。
+- 面板高度改为 `calc(100vh - safe-area-inset-top - safe-area-inset-bottom)`，避免 HA 给 `ha-panel-custom` 加安全区内边距后出现多余滚动条。
 - 版本升至 2026.12.6。
 
 ## 2026.12.5

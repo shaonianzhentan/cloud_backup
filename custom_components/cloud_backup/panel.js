@@ -2,9 +2,11 @@
  * HA 通过 extra module 加载本文件后，侧边栏面板渲染 <cloud_backup-panel>，
  * 组件从 hass 属性获取 fetchWithAuth 进行接口调用（HA 标准鉴权）。
  *
- * 说明：HA 的自定义面板运行在 iframe 内，拿不到 HA 的应用头，
- * 因此这里自绘一条与 HA app bar 同规格的顶栏，并通过 hass-toggle-menu
- * 事件把菜单按钮接到 HA 侧边栏（与 HA 原生面板行为一致）。
+ * 说明：panel_custom 用 module_url 注册且 embed_iframe=False（默认）时，HA 会直接
+ * document.createElement("cloud_backup-panel") 挂到主窗口的 <ha-panel-custom> 里，
+ * 不走 iframe，因此组件的 CSS 变量、事件冒泡都与 HA 主界面同域。
+ * 但 HA 的 app-header 是各内建面板自己渲染的，自定义面板拿不到，所以这里自绘一条
+ * 同规格顶栏，并把菜单按钮的点击通过 hass-toggle-menu 事件交回 HA。
  */
 const API = "/api/cloud_backup";
 
@@ -57,7 +59,7 @@ const STYLES = `
   --cb-surface: var(--card-background-color, #ffffff);
   --cb-bg: var(--primary-background-color, #fafafa);
   display: block;
-  min-height: 100vh;
+  min-height: calc(100vh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px));
   background: var(--cb-bg);
   color: var(--primary-text-color, #212121);
   font-family: var(--ha-font-family-body, var(--paper-font-body1_-_font-family, "Roboto", "Noto", system-ui, -apple-system, sans-serif));

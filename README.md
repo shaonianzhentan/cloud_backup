@@ -68,6 +68,34 @@ HomeAssistant/<实例UUID>/2026-12-05_1a2b3c4d.tar.meta
 
 > 说明：受保护（加密）的备份暂不支持选择性还原，请使用整包还原；文件级还原仅支持 Home Assistant 配置目录（/config）内的文件。
 
+### 传感器（单个实体）
+
+集成只暴露一个实体 `sensor.cloud_backup`（显示名「云备份」，设备页里归属「七牛云备份」设备）：
+
+- **状态**：最近一次备份的时间（`timestamp` 设备类，可直接用于自动化，例如「超过 48 小时没备份就提醒」）；
+- **属性**：`last_backup_at` / `last_backup_name` / `last_backup_id` / `last_backup_size` / `last_backup_size_text` / `last_backup_protected` / `last_backup_ha_version`、`backup_count`、`total_size` / `total_size_text`、`last_result`（成功/失败）/ `last_result_message` / `last_result_at`、`instance_uuid` / `instance_prefix` / `bucket` / `ha_version`、`backups`（最近 20 条的 `{name, date, backup_id, size, protected}`）、`scanned_at`。
+
+数据每 15 分钟从七牛云扫描一次本实例目录；通过 `cloud_backup.create` 服务或 HA 原生备份页上传完成后，会立即触发一次刷新。
+
+示例自动化（超过 48 小时未备份则通知）：
+
+```yaml
+automation:
+  - alias: 云备份超时提醒
+    triggers:
+      - trigger: time_pattern
+        hours: "/6"
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ as_timestamp(now()) - as_timestamp(states('sensor.cloud_backup')) > 172800 }}
+    actions:
+      - action: persistent_notification.create
+        data:
+          title: 云备份超时
+          message: 已超过 48 小时没有成功备份到七牛云。
+```
+
 ## 如果这个项目对你有帮助，请我喝杯<del style="font-size: 14px;">咖啡</del>奶茶吧😘
 |  |支付宝|微信|
 |---|---|---|

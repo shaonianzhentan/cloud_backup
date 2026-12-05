@@ -19,6 +19,7 @@ from .const import (
     CONF_DELETE_LOCAL,
     DATA_BACKUP_AGENT_LISTENERS,
     DOMAIN,
+    PLATFORMS,
 )
 from .panel import DATA_PANEL, async_setup_panel, async_unload_panel
 
@@ -42,6 +43,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if DATA_PANEL not in hass.data:
         await async_setup_panel(hass)
 
+    # 传感器平台（单实体：最近备份时间，其余数据走属性）
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
@@ -52,10 +56,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         listener()
     if hass.services.has_service(DOMAIN, "create"):
         hass.services.async_remove(DOMAIN, "create")
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     # 所有配置条目都已卸载时，移除侧边栏面板
     if not hass.config_entries.async_loaded_entries(DOMAIN):
         await async_unload_panel(hass)
-    return True
+    return unload_ok
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:

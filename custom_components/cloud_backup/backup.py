@@ -31,6 +31,7 @@ from .const import (
     DOMAIN,
 )
 from .qiniu import Qiniu, is_current_key, match_key, strip_date_prefix
+from .runtime import record_result
 
 LOGGER = logging.getLogger(__package__)
 
@@ -144,9 +145,17 @@ class QiniuBackupAgent(BackupAgent):
                 backup.as_dict(),
                 key,
             )
+        except Exception as err:  # noqa: BLE001
+            # 记录失败，让传感器能反映最近一次上传结果
+            record_result(self._hass, False, str(err), backup.backup_id)
+            raise
         finally:
             with suppress(OSError):
                 tmp_path.unlink()
+
+        record_result(
+            self._hass, True, f"备份「{backup.name}」已上传到七牛云", backup.backup_id
+        )
 
         pn_create(
             self._hass,

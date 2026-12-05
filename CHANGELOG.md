@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## 2026.12.7
+
+### 新增（单个传感器实体）
+
+- 新增 `sensor.py`，只暴露一个实体 `sensor.cloud_backup`（显示名「云备份」，归属「七牛云备份」设备页，`DeviceEntryType.SERVICE`）：
+  - 状态 = 最近一次备份的时间（`SensorDeviceClass.TIMESTAMP`），可直接用于自动化。
+  - 属性 = 最近备份的名称/ID/大小/是否加密/HA 版本、`backup_count`、`total_size`(bytes)/`total_size_text`、`last_result`(成功/失败)/`last_result_message`/`last_result_at`、`instance_uuid`/`instance_prefix`/`bucket`/`ha_version`、`backups`（最近 20 条 `{name,date,backup_id,size,protected}`）、`scanned_at`。
+- 数据用 `DataUpdateCoordinator` 每 15 分钟扫描一次本实例目录（`agent.async_list_backups()`），首次扫描失败不阻塞集成加载，后续自动重试。
+- 新增 `runtime.py`：跨模块记录最近一次上传结果（`record_result`），并提供传感器的按需刷新回调；`backup.py` 的上传路径在成功/失败时各记一次，成功后立刻 `async_request_refresh()`，因此 HA 原生备份页或 `cloud_backup.create` 上传完成后传感器立即更新。
+- `const.py` 的 `PLATFORMS` 由 `[]` 改为 `["sensor"]`；`__init__.py` 增加 `async_forward_entry_setups` / `async_unload_platforms`，卸载时一并卸载平台。
+- 版本升至 2026.12.7；README 增加「传感器（单个实体）」章节与「超过 48 小时未备份」自动化示例。
+
+### 验证
+
+- `python -m py_compile` 全模块通过；在 HA 2026.11.3 + qiniu SDK 环境中真实导入 `cloud_backup`、`cloud_backup.sensor`、`cloud_backup.runtime` 通过。
+- 行为验证（FakeHass 式构造）：有备份时状态解析为 `2026-12-05 03:00:12+08:00`，`last_backup_name`/`backup_count`/`total_size_text`（386077134 → 368.2 MB）/`instance_prefix`/`scanned_at` 取值正确；无备份时状态为 `None`、`backup_count` 为 0。
+- 未在真实 HA 上跑端到端（实体注册、设备页归属、刷新时机）验证，待在正式实例复核。
+
 ## 2026.12.6
 
 ### 变更（界面重做）

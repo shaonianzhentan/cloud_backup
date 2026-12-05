@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## 2026.12.8
+
+### 变更（移除选项流程）
+
+- `config_flow.py` 删除 `async_get_options_flow` 与 `OptionsFlowHandler`，集成不再有「选项（Options）」流程：配置页只剩 Access Key / Secret Key / Bucket Name 三项，集成卡片上不再出现「配置」按钮。
+- `const.py` 移除 `CONF_DELETE_LOCAL` 与 `DEFAULT_DELETE_LOCAL`。
+- `backup.py` 移除 `self._delete_local` 与上传成功后的自动删除本地逻辑，`QiniuBackupAgent` 不再读取任何删除配置。
+- `__init__.py` 的 `cloud_backup.create` 服务改为只看本次调用的 `delete` 参数（`bool(call.data.get("delete", False))`），默认保留本地备份；构造 agent 时直接传配置，不再强制覆盖 `delete_local`。
+- `translations/en.json` 删除 `options` 段与 `config.step.init`；`services.yaml` 重写 `delete` 字段说明（只由本次调用决定，默认 false）。
+- README 的「配置项：上传后删除本地备份」改为「关于『上传后删除本地备份』」，说明集成没有选项流程、删除只由服务参数控制；HA 原生备份页上传不会删除本地副本。
+
+### 验证
+
+- `python -m py_compile` 全模块通过，`translations/en.json` JSON 解析通过。
+- 在 HA 2026.11.3 + qiniu SDK 环境真实导入 `cloud_backup`：`const` 已无 `CONF_DELETE_LOCAL`，`config_flow` 无 `OptionsFlowHandler`、类上只保留 HA 基类自带的 `async_get_options_flow`（未覆写即不提供选项流），`QiniuBackupAgent` 无 `_delete_local` 属性，`CREATE_SCHEMA` 只含 `delete`。
+- 未在真实 HA 上端到端验证（集成卡片无「配置」按钮、`cloud_backup.create` 传/不传 `delete` 的本地文件行为），待在正式实例复核。
+
 ## 2026.12.7
 
 ### 新增（单个传感器实体）

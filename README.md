@@ -27,14 +27,14 @@ condition: []
 action:
   - service: cloud_backup.create
     data:
-      delete: true   # 可选：上传完成后删除本地备份文件（覆盖集成配置中的选项）
+      delete: true   # 可选：上传完成后删除本地备份文件（默认 false，不传即保留）
 ```
 
 `cloud_backup.create` 的执行流程：
 
 1. 先执行 Home Assistant 系统备份，生成本地 `.tar` 备份文件；
 2. 系统备份完成后，将备份文件连同元数据上传到七牛云（对象 key 形如 `HomeAssistant/<实例UUID>/<日期>_<backup_id>.tar`，元数据为同名 `.meta`）；
-3. 根据配置项（或本次调用的 `delete` 参数）决定是否删除本地备份文件，云端副本始终保留。
+3. 仅当本次调用传入 `delete: true` 时删除本地备份文件（默认保留），云端副本始终保留。
 
 ### 多实例隔离
 
@@ -50,11 +50,18 @@ HomeAssistant/<实例UUID>/2026-12-05_1a2b3c4d.tar.meta
 > 只认上面这一种布局。旧版路径 `HomeAssistant/<实例UUID>/<HA版本>/...` 和 `HomeAssistant/unknown/...` 不再参与列表、还原或删除；需要保留的历史备份请先在七牛云控制台移到 `HomeAssistant/<实例UUID>/` 下，并改成 `YYYY-MM-DD_<backup_id>.tar` 的命名。
 
 
-### 配置项：上传后删除本地备份
+### 关于「上传后删除本地备份」
 
-在集成配置页面点击「配置」→「上传后删除本地备份」即可开启。开启后，每次通过本插件上传完成都会自动清理本地备份，仅保留云端副本（适合磁盘空间紧张的設備）。
+集成**没有选项（Options）流程**，配置页只有七牛云的 AK / SK / 存储桶三项，不提供「上传后删除本地备份」开关。删不删本地文件只在调用服务时用参数指定：
 
-> 另外，在 Home Assistant 自带的「备份」页面创建备份并选择「七牛云备份」作为上传目标时，也会走同一套上传逻辑；若开启了上面的选项，上传完成后同样会自动删除本地副本。
+```yaml
+action:
+  - service: cloud_backup.create
+    data:
+      delete: true   # 不传或传 false 则保留本地备份
+```
+
+> 在 HA 自带的「备份」页面创建备份、选择「七牛云备份」作为上传目标时，走的是 HA 原生的备份上传流程，本插件不会删除本地副本；需要清理本地文件请改用 `cloud_backup.create` 服务并传 `delete: true`。
 
 ### 侧边栏「云备份」面板
 

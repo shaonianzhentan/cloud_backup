@@ -1,10 +1,10 @@
 create:
   name: Create
-  description: 创建 Home Assistant 系统备份，上传到七牛云，并按配置删除本地备份
+  description: 创建 Home Assistant 系统备份并上传到七牛云
   fields:
     delete:
       name: Delete
-      description: 上传完成后，删除本地备份文件（覆盖集成配置中的“上传后删除本地备份”选项）
+      description: 上传完成后删除本地备份文件；默认为 false，即保留本地备份。删除与否只由本次调用决定。
       example: true
       selector:
         boolean:

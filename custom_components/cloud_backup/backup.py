@@ -25,7 +25,6 @@ from .const import (
     AGENT_NAME,
     CONF_ACCESS_KEY,
     CONF_BUCKET_NAME,
-    CONF_DELETE_LOCAL,
     CONF_SECRET_KEY,
     DATA_BACKUP_AGENT_LISTENERS,
     DOMAIN,
@@ -102,7 +101,6 @@ class QiniuBackupAgent(BackupAgent):
             data[CONF_SECRET_KEY],
             data[CONF_BUCKET_NAME],
         )
-        self._delete_local = bool(data.get(CONF_DELETE_LOCAL, False))
 
     @property
     def qiniu(self) -> Qiniu:
@@ -163,9 +161,6 @@ class QiniuBackupAgent(BackupAgent):
             title="云备份成功",
             notification_id=f"{DOMAIN}.{backup.backup_id}",
         )
-
-        if self._delete_local:
-            self._hass.async_create_task(self.async_delete_local(backup.backup_id))
 
     async def async_delete_local(self, backup_id: str) -> None:
         """仅删除本地备份文件，保留云端副本。"""

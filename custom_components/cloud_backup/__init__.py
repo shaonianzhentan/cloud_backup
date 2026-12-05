@@ -16,14 +16,13 @@ from homeassistant.helpers import config_validation as cv
 
 from .backup import QiniuBackupAgent, async_stream_file
 from .const import (
-    CONF_DELETE_LOCAL,
     DATA_BACKUP_AGENT_LISTENERS,
     DOMAIN,
     PLATFORMS,
 )
 from .panel import DATA_PANEL, async_setup_panel, async_unload_panel
 
-# cloud_backup.create 服务：是否上传后删除本地备份
+# cloud_backup.create 服务：是否上传后删除本地备份（唯一入口，不做成全局配置）
 CREATE_SCHEMA = vol.Schema({vol.Optional("delete"): cv.boolean})
 
 
@@ -64,7 +63,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """配置更新后通知 BackupManager 刷新代理（删除本地等选项可能变化）。"""
+    """配置更新后通知 BackupManager 刷新代理（如重新认证修改了凭据）。"""
     for listener in hass.data.get(DATA_BACKUP_AGENT_LISTENERS, []):
         listener()
 
@@ -87,12 +86,13 @@ def _fallback_meta(backup_id: str) -> AgentBackup:
 
 
 async def _async_create_service(call) -> dict:
-    """创建系统备份 → 上传到七牛云 → 按配置删除本地备份。
+    """创建系统备份 → 上传到七牛云 → 按服务参数决定是否删除本地备份。
 
     流程：
     1. 通过 BackupManager 创建一个本地系统备份；
     2. 读取该备份的元数据，连同 .tar 一起上传到七牛云；
-    3. 若服务参数 ``delete`` 或配置项 ``delete_local`` 为真，删除本地备份。
+    3. 仅当本次服务调用传入 ``delete: true`` 时删除本地备份
+       （不在集成配置里做全局开关）。
     """
     hass: HomeAssistant = call.hass
     entries = hass.config_entries.async_loaded_entries(DOMAIN)
@@ -101,7 +101,7 @@ async def _async_create_service(call) -> dict:
     entry = entries[0]
     data = {**entry.data, **entry.options}
 
-    delete_local = call.data.get("delete", data.get(CONF_DELETE_LOCAL, False))
+    delete_local = bool(call.data.get("delete", False))
 
     manager = hass.data.get(DATA_MANAGER)
     if manager is None:
@@ -129,10 +129,7 @@ async def _async_create_service(call) -> dict:
     if meta is None:
         meta = _fallback_meta(slug)
 
-    # 复制一份配置并关闭自动删本地，删不删由本次服务参数决定，避免重复删除
-    agent = QiniuBackupAgent(
-        hass, {**data, CONF_DELETE_LOCAL: False}, entry.entry_id
-    )
+    agent = QiniuBackupAgent(hass, data, entry.entry_id)
     await agent.async_upload_backup(
         open_stream=lambda: async_stream_file(hass, local_path),
         backup=meta,

@@ -17,6 +17,3 @@ AGENT_NAME = "七牛云备份"
 CONF_ACCESS_KEY = "access_key"
 CONF_SECRET_KEY = "secret_key"
 CONF_BUCKET_NAME = "bucket_name"
-CONF_DELETE_LOCAL = "delete_local"
-
-DEFAULT_DELETE_LOCAL = False

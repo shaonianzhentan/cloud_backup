@@ -33,8 +33,22 @@ action:
 `cloud_backup.create` 的执行流程：
 
 1. 先执行 Home Assistant 系统备份，生成本地 `.tar` 备份文件；
-2. 系统备份完成后，将备份文件上传到七牛云（对象 key 形如 `HomeAssistant/<实例UUID>/<HA版本>/<日期>_<文件名>`）；
+2. 系统备份完成后，将备份文件连同元数据上传到七牛云（对象 key 形如 `HomeAssistant/<实例UUID>/<日期>_<backup_id>.tar`，元数据为同名 `.meta`）；
 3. 根据配置项（或本次调用的 `delete` 参数）决定是否删除本地备份文件，云端副本始终保留。
+
+### 多实例隔离
+
+每个 HA 实例在七牛云上有自己独立的目录，路径取实例的 `core.uuid`：
+
+```
+HomeAssistant/<实例UUID>/2026-12-05_1a2b3c4d.tar
+HomeAssistant/<实例UUID>/2026-12-05_1a2b3c4d.tar.meta
+```
+
+家里、办公室、测试环境等多套 HA 各自上传到自己的目录，面板的列表 / 还原 / 删除都只作用于本实例目录，互不干扰。路径里**不再包含 HA 版本号**，升级 HA 后旧备份仍能在列表里看到；面板顶部会显示当前实例的前缀与 UUID 前 8 位，便于核对。
+
+> 只认上面这一种布局。旧版路径 `HomeAssistant/<实例UUID>/<HA版本>/...` 和 `HomeAssistant/unknown/...` 不再参与列表、还原或删除；需要保留的历史备份请先在七牛云控制台移到 `HomeAssistant/<实例UUID>/` 下，并改成 `YYYY-MM-DD_<backup_id>.tar` 的命名。
+
 
 ### 配置项：上传后删除本地备份
 

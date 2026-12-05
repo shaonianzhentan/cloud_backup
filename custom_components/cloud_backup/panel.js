@@ -58,6 +58,8 @@ td.ops button { margin-right: 6px; }
 .footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .footer input { flex: 1; min-width: 180px; padding: 7px 10px; border: 1px solid var(--divider-color, #ccc); border-radius: 6px; font-size: 13px; color: inherit; background: var(--card-bg-color, #fff); }
 .hint { font-size: 12px; color: var(--secondary-text-color, #999); margin-top: 8px; width: 100%; }
+.subtitle { font-size: 12px; color: var(--secondary-text-color, #999); margin: -4px 0 12px; word-break: break-all; }
+.subtitle code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .note { font-size: 14px; line-height: 1.6; margin: 10px 0 16px; word-break: break-all; }
 .note.err { color: #c62828; }
 .actions { display: flex; justify-content: flex-end; gap: 10px; }
@@ -69,6 +71,7 @@ class CloudBackupPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._backups = null;
+    this._info = null;
     this._loading = false;
     this._msg = null;
     this._modal = null;
@@ -84,6 +87,7 @@ class CloudBackupPanel extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     if (!this._backups && !this._loading) {
+      this.loadInfo();
       this.loadList();
     } else {
       this.render();
@@ -107,6 +111,12 @@ class CloudBackupPanel extends HTMLElement {
   }
 
   // ---------- 主界面 ----------
+
+  async loadInfo() {
+    const data = await this.api("/info");
+    if (!data.error) this._info = data;
+    this.render();
+  }
 
   async loadList() {
     this._loading = true;
@@ -153,12 +163,16 @@ class CloudBackupPanel extends HTMLElement {
         <thead><tr><th>备份名称</th><th>备份时间</th><th>大小</th><th>HA版本</th><th>加密</th><th>操作</th></tr></thead>
         <tbody>${rows}</tbody></table>`;
     }
+    const prefix = this._info && this._info.prefix
+      ? `<div class="subtitle">本实例：<code>${esc(this._info.prefix)}</code>（UUID ${esc((this._info.instance_uuid || "").slice(0, 8))}，多实例按此目录隔离）</div>`
+      : "";
     return `
       <div class="toolbar">
         <h2>云备份（七牛云）</h2>
         <button data-action="cleanup">清理临时文件</button>
         <button class="primary" data-action="refresh">刷新</button>
       </div>
+      ${prefix}
       ${msg}${table}`;
   }
 
@@ -166,7 +180,7 @@ class CloudBackupPanel extends HTMLElement {
 
   handleAction(ds) {
     switch (ds.action) {
-      case "refresh": this.loadList(); break;
+      case "refresh": this.loadInfo(); this.loadList(); break;
       case "cleanup": this.cleanup(); break;
       case "restore": this.selectRestore(ds.id); break;
       case "restore-full": this.fullRestore(ds.id, ds.protected === "true"); break;

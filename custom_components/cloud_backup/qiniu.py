@@ -1,19 +1,87 @@
-"""七牛云存储封装。"""
+"""七牛云存储封装。
+
+对象路径约定（每个 HA 实例一个独立目录，便于列表与还原互不干扰）：
+
+    HomeAssistant/<实例UUID>/<YYYY-MM-DD>_<backup_id>.tar
+    HomeAssistant/<实例UUID>/<YYYY-MM-DD>_<backup_id>.tar.meta
+
+实例 UUID 取自 HA 的 core.uuid，跨版本、跨重启保持不变；路径里不再放
+HA 版本号，避免升级后旧备份“消失”。
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.request
 from logging import getLogger
 
 import qiniu
 from homeassistant.const import __version__ as current_version
-from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.util.json import load_json
 
 LOGGER = getLogger(__package__)
+
+# 对象根目录，下一层就是实例 UUID
+PREFIX_ROOT = "HomeAssistant"
+
+# 实例 UUID 在 hass.data 中的键（HA 启动时已加载）
+INSTANCE_UUID_KEY = "core.uuid"
+
+# 对象名日期前缀，统一 YYYY-MM-DD_
+_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_")
+
+# 合法日期（YYYY-MM-DD），用于校验 backup.date
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def instance_uuid(hass) -> str:
+    """返回当前 HA 实例的唯一 ID（跨版本稳定）。"""
+    try:
+        uuid = hass.data.get(INSTANCE_UUID_KEY)
+    except Exception:  # noqa: BLE001 - 极早期调用时 hass.data 可能不可用
+        uuid = None
+    if uuid:
+        return uuid
+
+    # 兜底：直接读 .storage/core.uuid（必须用 config 目录绝对路径，
+    # 不能用相对路径，否则结果依赖进程工作目录）
+    try:
+        data = load_json(hass.config.path(".storage/core.uuid"), {})
+        uuid = data["data"]["uuid"]
+    except Exception:  # noqa: BLE001 - 文件不存在或格式异常
+        LOGGER.warning("读取 core.uuid 失败，实例路径将退回 unknown")
+        return "unknown"
+    return uuid or "unknown"
+
+
+def strip_date_prefix(name: str) -> str:
+    """去掉 key 文件名上的日期前缀。"""
+    return _DATE_PREFIX_RE.sub("", name)
+
+
+def is_current_key(prefix: str, key: str) -> bool:
+    """判断 key 是否属于当前布局（实例目录下直接一级的 .tar）。"""
+    if not key.startswith(prefix) or not key.endswith(".tar"):
+        return False
+    # 旧布局会在实例目录下多一层版本号目录，直接排除
+    return "/" not in key[len(prefix) :]
+
+
+def match_key(keys: list[str], backup_id: str) -> str | None:
+    """在对象 key 列表里找出 backup_id 对应的 .tar。
+
+    只认当前布局：``<YYYY-MM-DD>_<backup_id>.tar``（或直接用 backup_id 命名）。
+    """
+    for key in keys:
+        if not key.endswith(".tar"):
+            continue
+        base = key.rsplit("/", 1)[-1][: -len(".tar")]
+        if base == backup_id or strip_date_prefix(base) == backup_id:
+            return key
+    return None
 
 
 class Qiniu:
@@ -24,12 +92,10 @@ class Qiniu:
         self.auth = qiniu.Auth(access_key, secret_key)
         self.bucket_name = bucket_name
         self.bucket = qiniu.BucketManager(self.auth)
-        try:
-            uuid = load_json(os.path.abspath(f"{STORAGE_DIR}/core.uuid"))["data"]["uuid"]
-        except Exception:  # noqa: BLE001 - 文件不存在时使用占位符
-            uuid = "unknown"
-        # 统一前缀：HomeAssistant/<实例UUID>/<HA版本>/，便于多实例/多版本隔离
-        self.prefix = f"HomeAssistant/{uuid}/{current_version}/"
+        self.instance_uuid = instance_uuid(hass)
+        self.ha_version = current_version
+        # 单实例目录：HomeAssistant/<UUID>/
+        self.prefix = f"{PREFIX_ROOT}/{self.instance_uuid}/"
 
     def validate(self) -> bool:
         """验证密钥与 bucket 是否可用（列举前缀下的对象）。"""
@@ -40,24 +106,20 @@ class Qiniu:
             LOGGER.exception("七牛云校验失败")
             return False
 
-    def _key(self, localfile: str) -> str:
-        today = time.strftime("%y_%m_%d_", time.localtime())
-        return self.prefix + today + os.path.basename(localfile)
+    @staticmethod
+    def _today() -> str:
+        """返回用于对象名的日期前缀。"""
+        return time.strftime("%Y-%m-%d", time.localtime())
 
-    def key_for(self, name: str) -> str:
-        """根据文件名构造对象 key（含日期前缀）。"""
-        today = time.strftime("%y_%m_%d_", time.localtime())
-        return self.prefix + today + name
-
-    def upload(self, localfile: str) -> str:
-        """上传本地文件，返回对象 key。"""
-        key = self._key(localfile)
-        token = self.auth.upload_token(self.bucket_name, key, 3600)
-        ret, info = qiniu.put_file(token, key, localfile)
-        if info.status_code != 200 or ret is None:
-            raise RuntimeError(f"七牛云上传失败: {info}")
-        LOGGER.info("已上传备份到七牛云: %s", key)
-        return key
+    def key_for(self, backup_id: str, *, date: str | None = None) -> str:
+        """由 backup_id 构造对象 key（带日期前缀，仅在实例目录内）。"""
+        name_date = self._today()
+        if date:
+            candidate = date[:10]
+            # backup.date 可能是 "unknown" 等非日期值，非法时退回今天
+            if _ISO_DATE_RE.fullmatch(candidate):
+                name_date = candidate
+        return f"{self.prefix}{name_date}_{backup_id}.tar"
 
     def upload_data(self, key: str, data: bytes) -> str:
         """上传内存中的字节数据（用于备份元数据）。"""
@@ -73,13 +135,14 @@ class Qiniu:
         if info.status_code != 200:
             raise RuntimeError(f"七牛云删除失败: {info}")
 
-    def list_keys(self) -> list[str]:
-        """列出 prefix 下的所有对象 key。"""
+    def list_keys(self, prefix: str | None = None) -> list[str]:
+        """列出实例目录（含历史版本子目录）下的所有对象 key。"""
         keys: list[str] = []
         marker: str | None = None
+        list_prefix = self.prefix if prefix is None else prefix
         while True:
             ret, _, info = self.bucket.list(
-                self.bucket_name, self.prefix, marker, 1000, None
+                self.bucket_name, list_prefix, marker, 1000, None
             )
             if info.status_code != 200 or ret is None:
                 LOGGER.warning("列举七牛云对象失败: %s", info)
@@ -108,7 +171,7 @@ class Qiniu:
         self, localfile: str, metadata: dict, key: str | None = None
     ) -> str:
         """上传备份文件并把 AgentBackup 元数据作为 <key>.meta 一并上传。"""
-        key = key or self._key(localfile)
+        key = key or self.key_for(os.path.basename(localfile).removesuffix(".tar"))
         token = self.auth.upload_token(self.bucket_name, key, 3600)
         ret, info = qiniu.put_file(token, key, localfile)
         if info.status_code != 200 or ret is None:

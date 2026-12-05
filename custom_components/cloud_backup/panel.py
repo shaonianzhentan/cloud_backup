@@ -1,8 +1,7 @@
 """云备份侧边栏 JS 面板与还原接口。
 
 面板为原生 Web Component（cloud_backup-panel，见 panel.js，无第三方依赖）：
-- 通过 ``frontend.async_register_extra_module_url`` 注入 panel.js；
-- 通过 ``frontend.async_register_panel(webcomponent_name=...)`` 注册侧边栏面板；
+- 通过 ``panel_custom.async_register_panel(module_url=...)`` 注册（HA 2026.11）；
 - 接口使用 HA 标准鉴权（面板内通过 ``hass.fetchWithAuth`` 调用），仅管理员可用。
 
 功能：备份列表 / 删除云备份 / 选择性还原（下载备份到临时目录 → 列出配置归档
@@ -19,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import web
-from homeassistant.components import frontend
+from homeassistant.components import frontend, panel_custom
 from homeassistant.components.backup.const import DATA_MANAGER
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
@@ -47,8 +46,9 @@ def _get_agent(hass: HomeAssistant) -> QiniuBackupAgent:
     entries = hass.config_entries.async_loaded_entries(DOMAIN)
     if not entries:
         raise RuntimeError("cloud_backup 未配置")
-    data = {**entries[0].data, **entries[0].options}
-    return QiniuBackupAgent(hass, data)
+    entry = entries[0]
+    data = {**entry.data, **entry.options}
+    return QiniuBackupAgent(hass, data, entry.entry_id)
 
 
 def _tasks(hass: HomeAssistant) -> dict[str, dict]:
@@ -261,9 +261,15 @@ async def _async_restore_full(
     agent_id = _find_agent_id(hass)
     if agent_id is None:
         raise RuntimeError("未找到七牛云备份代理")
-    kwargs: dict[str, Any] = {"backup_id": backup_id, "agent_id": agent_id}
-    if password:
-        kwargs["password"] = password
+    kwargs: dict[str, Any] = {
+        "backup_id": backup_id,
+        "agent_id": agent_id,
+        "password": password,
+        "restore_addons": None,
+        "restore_database": True,
+        "restore_folders": None,
+        "restore_homeassistant": True,
+    }
     hass.async_create_task(manager.async_restore_backup(**kwargs))
 
 
@@ -303,6 +309,31 @@ class CloudBackupPanelJSView(HomeAssistantView):
             text=js_path.read_text(encoding="utf-8"),
             content_type="text/javascript",
             charset="utf-8",
+        )
+
+
+class CloudBackupInfoView(_BaseView):
+    """本实例的存储位置信息（用于面板顶部展示，确认多实例隔离）。"""
+
+    url = "/api/cloud_backup/info"
+    name = "api:cloud_backup:info"
+
+    async def get(self, request: web.Request) -> web.Response:
+        """返回实例 UUID、对象前缀与 HA 版本。"""
+        hass: HomeAssistant = request.app["hass"]
+        if not _is_admin(hass, request):
+            return self._deny("需要管理员权限", HTTPStatus.FORBIDDEN)
+        try:
+            agent = _get_agent(hass)
+        except Exception as err:  # noqa: BLE001
+            return self.json({"error": str(err)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        return self.json(
+            {
+                "instance_uuid": agent.qiniu.instance_uuid,
+                "prefix": agent.qiniu.prefix,
+                "ha_version": agent.qiniu.ha_version,
+                "bucket": agent.qiniu.bucket_name,
+            }
         )
 
 
@@ -482,27 +513,6 @@ class CloudBackupCleanupView(_BaseView):
         return self.json({"cleaned": True})
 
 
-def _register_extra_module(hass: HomeAssistant, url: str) -> None:
-    """兼容不同 HA 版本的 extra module 注册接口。"""
-    register = getattr(frontend, "async_register_extra_module_url", None) or getattr(
-        frontend, "add_extra_module_url", None
-    )
-    if register is None:
-        LOGGER.error("当前 HA 版本不支持 extra module 注册，面板 JS 无法注入")
-        return
-    register(hass, url)
-
-
-def _unregister_extra_module(hass: HomeAssistant, url: str) -> None:
-    """兼容不同 HA 版本的 extra module 注销接口。"""
-    unregister = getattr(
-        frontend, "async_remove_extra_module_url", None
-    ) or getattr(frontend, "remove_extra_module_url", None)
-    if unregister is None:
-        return
-    unregister(hass, url)
-
-
 async def async_setup_panel(hass: HomeAssistant) -> None:
     """注册侧边栏面板与接口。"""
     hass.data[DATA_PANEL] = {"tasks": {}}
@@ -513,6 +523,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
     )
 
     hass.http.register_view(CloudBackupPanelJSView())
+    hass.http.register_view(CloudBackupInfoView())
     hass.http.register_view(CloudBackupListView())
     hass.http.register_view(CloudBackupPrepareView())
     hass.http.register_view(CloudBackupTaskView())
@@ -521,12 +532,11 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
     hass.http.register_view(CloudBackupDeleteView())
     hass.http.register_view(CloudBackupCleanupView())
 
-    # 注入面板 JS 模块，并注册侧边栏面板（原生 Web Component）
-    _register_extra_module(hass, PANEL_JS_URL)
-    frontend.async_register_panel(
+    await panel_custom.async_register_panel(
         hass,
         frontend_url_path=DOMAIN,
         webcomponent_name="cloud_backup-panel",
+        module_url=PANEL_JS_URL,
         require_admin=True,
         sidebar_title="云备份",
         sidebar_icon="mdi:cloud-upload-outline",
@@ -535,8 +545,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
 
 
 async def async_unload_panel(hass: HomeAssistant) -> None:
-    """移除侧边栏面板与 JS 模块。"""
+    """移除侧边栏面板。"""
     frontend.async_remove_panel(hass, DOMAIN)
-    _unregister_extra_module(hass, PANEL_JS_URL)
     hass.data.pop(DATA_PANEL, None)
     LOGGER.info("侧边栏「云备份」面板已移除")

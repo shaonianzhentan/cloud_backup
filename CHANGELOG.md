@@ -2,16 +2,13 @@
 
 ## 2026.12.5
 
-> 版本号规则：`年份.月.日`（发布日期）。同一天内的多次改动共用同一版本号，不额外递增末位。
+> 版本号规则：`年.月.日.当日序号`（4 段）。前三段取发版当天日期，末位是当天第几个版本，逐次 +1；次日重新从 1 开始。
 
-### 修复
+### 2026.12.5.1 修复备份代理注册与对象路径布局
 
 - 修复备份代理从未注册成功的问题：`QiniuBackupAgent` 缺 `unique_id`，`BackupAgent.agent_id` 取属性时抛 `AttributeError`，异常发生在后台任务里被吞掉，表现为「集成正常、但 HA 备份页面里没有七牛云备份目标」。现用配置条目 `entry_id` 作为 `unique_id`。
 - 修复升级后旧备份在列表中集体消失的问题：对象 key 不再包含 HA 版本号，统一为 `HomeAssistant/<UUID>/<YYYY-MM-DD>_<backup_id>.tar`；列表只列实例目录下这一层，旧布局（版本号子目录、`unknown` 目录）不参与列表 / 还原 / 删除，不做兼容。
 - 修复实例 UUID 读取依赖进程工作目录的问题：改用 `hass.data["core.uuid"]`，兜底读 `hass.config.path(".storage/core.uuid")`，避免落到 `HomeAssistant/unknown/`。
-
-### 变更（上传与列表）
-
 - `cloud_backup.create` 统一走 `upload_backup_with_meta`：上传 `.tar` 的同时写 `<key>.meta`，列表里的名称、时间、大小、HA 版本不再退化成占位值。
 - 上传改为按 1 MB 分块、写盘放执行器线程，并回调 `on_progress(bytes_uploaded=...)`，不再阻塞事件循环。
 - 由 `backup_id` 反查云端 key 改为精确匹配（只认 `YYYY-MM-DD_<backup_id>.tar`），不再用 `endswith` 模糊匹配，避免同名不同日期备份误撞。
@@ -19,7 +16,7 @@
 - 侧边栏面板顶部显示当前实例的对象前缀与 UUID 前 8 位，方便确认多实例隔离；新增 `/api/cloud_backup/info` 接口。
 - 改动前源码备份：`_backup_2026-12-05/`（已加入 .gitignore）。
 
-### 变更（面板界面重做为 HA 原生观感）
+### 2026.12.5.2 面板界面重做为 HA 原生观感
 
 - 侧边栏面板改为与 Home Assistant 一体的原生观感：自绘一条与 HA app bar 同规格（56px 高、`--app-header-background-color`、`--app-header-box-shadow`、20px/400 标题）的顶栏，左侧菜单按钮点击后派发 `hass-toggle-menu` 事件，交给 HA 打开侧边栏（与 HA 原生面板行为一致）。
 - 去掉原来自绘的「云备份（七牛云）」独立标题行与刷新/清理文字按钮，改为顶栏右侧两个 40px 圆形图标按钮（刷新、清理临时文件），刷新时图标旋转。
@@ -31,7 +28,7 @@
 - 但 HA 的 `app-header` 是各内建面板（lovelace / config / history）自己渲染的，自定义面板不在该体系内，拿不到也借不到原生顶栏；因此采用「面板自绘同规格 app bar + 菜单按钮派发 `hass-toggle-menu`」的方案，视觉与交互对齐原生面板。
 - 面板高度改为 `calc(100vh - safe-area-inset-top - safe-area-inset-bottom)`，避免 HA 给 `ha-panel-custom` 加安全区内边距后出现多余滚动条。
 
-### 新增（单个传感器实体）
+### 2026.12.5.3 新增单个传感器实体
 
 - 新增 `sensor.py`，只暴露一个实体 `sensor.cloud_backup`（显示名「云备份」，归属「七牛云备份」设备页，`DeviceEntryType.SERVICE`）：
   - 状态 = 最近一次备份的时间（`SensorDeviceClass.TIMESTAMP`），可直接用于自动化。
@@ -41,7 +38,7 @@
 - `const.py` 的 `PLATFORMS` 由 `[]` 改为 `["sensor"]`；`__init__.py` 增加 `async_forward_entry_setups` / `async_unload_platforms`，卸载时一并卸载平台。
 - README 增加「传感器（单个实体）」章节与「超过 48 小时未备份」自动化示例。
 
-### 变更（移除选项流程）
+### 2026.12.5.4 移除选项流程，删除本地备份只由服务参数控制
 
 - `config_flow.py` 删除 `async_get_options_flow` 与 `OptionsFlowHandler`，集成不再有「选项（Options）」流程：配置页只剩 Access Key / Secret Key / Bucket Name 三项，集成卡片上不再出现「配置」按钮。
 - `const.py` 移除 `CONF_DELETE_LOCAL` 与 `DEFAULT_DELETE_LOCAL`。

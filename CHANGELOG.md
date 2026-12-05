@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## 2026.12.6
+
+### 变更（界面重做）
+
+- 侧边栏面板改为与 Home Assistant 一体的原生观感：自绘一条与 HA app bar 同规格（56px 高、`--app-header-background-color`、`--app-header-box-shadow`、20px/400 标题）的顶栏，左侧菜单按钮点击后派发 `hass-toggle-menu` 事件，交给 HA 打开侧边栏（与 HA 原生面板行为一致）。
+- 去掉原来自绘的「云备份（七牛云）」独立标题行与刷新/清理文字按钮，改为顶栏右侧两个 40px 圆形图标按钮（刷新、清理临时文件），刷新时图标旋转。
+- 列表由表格改为 HA 卡片 + 列表行：卡片使用 `--ha-card-*` 变量，单行「名称 + （时间 · 大小 · HA 版本 · 加密）」两行式排版，操作区为「选择还原」文字按钮 + 整包还原/删除图标按钮；窄屏自动换行。
+- 内容区改为 `max-width: 1120px` 居中，不再铺满整屏；空状态、加载骨架、提示条、弹窗（HA dialog 风格：22px 标题、右上关闭、底部分隔操作栏）、文件树、还原目标输入框全部按 HA 控件规范重排。
+- 全部配色/圆角/阴影走 HA 主题变量（`--primary-background-color`、`--card-background-color`、`--divider-color`、`--primary-color`、`--error-color`、`--warning-color`、`--ha-card-border-radius` 等），深色主题自动适配。
+- 顶部实例信息行显示本实例前缀、UUID 前 8 位以及「N 份备份 · 共 X GB」统计。
+- `panel.js` 已用 `node --check`（Node 22）通过语法校验。
+
+### 说明
+
+- HA 的自定义面板（`panel_custom` + `module_url`）运行在 iframe 内，无法直接渲染 HA 的 `app-header`，也不再接收 HA 顶栏；因此采用 HA 官方推荐的「面板自绘 app bar + `hass-toggle-menu`」方案，视觉与交互对齐原生面板。
+- 版本升至 2026.12.6。
+
 ## 2026.12.5
 
 ### 修复

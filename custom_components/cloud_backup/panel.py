@@ -302,11 +302,14 @@ class CloudBackupPanelJSView(HomeAssistantView):
     name = "api:cloud_backup:panel_js"
     requires_auth = False
 
+    def __init__(self, text: str) -> None:
+        """缓存 panel.js 内容，避免在事件循环里读文件。"""
+        self._text = text
+
     async def get(self, request: web.Request) -> web.Response:
         """返回 panel.js。"""
-        js_path = Path(__file__).parent / "panel.js"
         return web.Response(
-            text=js_path.read_text(encoding="utf-8"),
+            text=self._text,
             content_type="text/javascript",
             charset="utf-8",
         )
@@ -513,6 +516,11 @@ class CloudBackupCleanupView(_BaseView):
         return self.json({"cleaned": True})
 
 
+def _read_panel_js() -> str:
+    """读取 panel.js（阻塞 IO，仅供 executor 调用）。"""
+    return (Path(__file__).parent / "panel.js").read_text(encoding="utf-8")
+
+
 async def async_setup_panel(hass: HomeAssistant) -> None:
     """注册侧边栏面板与接口。"""
     hass.data[DATA_PANEL] = {"tasks": {}}
@@ -522,7 +530,10 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         shutil.rmtree, hass.config.path(TMP_DIR_NAME), True
     )
 
-    hass.http.register_view(CloudBackupPanelJSView())
+    # 面板 JS 只在启动时读一次，接口直接返回内存里的字符串
+    panel_js = await hass.async_add_executor_job(_read_panel_js)
+
+    hass.http.register_view(CloudBackupPanelJSView(panel_js))
     hass.http.register_view(CloudBackupInfoView())
     hass.http.register_view(CloudBackupListView())
     hass.http.register_view(CloudBackupPrepareView())

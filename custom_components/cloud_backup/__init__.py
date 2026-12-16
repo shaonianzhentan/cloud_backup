@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
-from .backup import QiniuBackupAgent, async_stream_file
+from .backup import QiniuBackupAgent, async_stream_file, pick_local_agent
 from .const import (
     DATA_BACKUP_AGENT_LISTENERS,
     DOMAIN,
@@ -89,8 +89,10 @@ async def _async_create_service(call) -> dict:
     """创建系统备份 → 上传到七牛云 → 按服务参数决定是否删除本地备份。
 
     流程：
-    1. 通过 BackupManager 创建一个本地系统备份；
-    2. 读取该备份的元数据，连同 .tar 一起上传到七牛云；
+    1. 通过 BackupManager 创建备份。有磁盘备份代理（Core/Container）时先落本地，
+       由本服务读取文件再上传；没有磁盘代理（HA OS/Supervised）时直接把七牛
+       代理作为创建目标，由 HA 生成备份流交给本代理上传，不落本地文件。
+    2. 读取该备份的元数据，连同 .tar 一起上传到七牛云。
     3. 仅当本次服务调用传入 ``delete: true`` 时删除本地备份
        （不在集成配置里做全局开关）。
     """
@@ -107,10 +109,47 @@ async def _async_create_service(call) -> dict:
     if manager is None:
         raise HomeAssistantError("备份组件不可用")
 
-    local_agent_id = next(iter(manager.local_backup_agents))
-    # 仅创建本地备份，上传由本服务自行完成，避免依赖代理注册时机
+    agent = QiniuBackupAgent(hass, data, entry.entry_id)
+    local_agent = pick_local_agent(manager)
+
+    # 只有真正的 LocalBackupAgent 才有 get_backup_path（HA OS 的 hassio 代理没有）
+    has_local_file = local_agent is not None and hasattr(
+        local_agent, "get_backup_path"
+    )
+
+    if not has_local_file:
+        # 无磁盘备份代理：让 HA 直接写入七牛云，不需要本地中转文件
+        if agent.agent_id not in manager.backup_agents:
+            raise HomeAssistantError(
+                "七牛云备份代理尚未在备份组件中注册，请稍后重试或重启 Home Assistant"
+            )
+        try:
+            new_backup = await manager.async_create_backup(
+                agent_ids=[agent.agent_id],
+                include_addons=None,
+                include_all_addons=False,
+                include_database=True,
+                include_folders=None,
+                include_homeassistant=True,
+                name=None,
+                password=None,
+            )
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(f"创建云备份失败：{err}") from err
+        slug = new_backup.backup_job_id
+        date: str | None = None
+        with suppress(Exception):
+            date = ((await agent.async_get_backup(slug)).date or "")[:10] or None
+        return {
+            "backup_id": slug,
+            "uploaded": True,
+            "delete_local": False,
+            "key": agent.qiniu.key_for(slug, date=date),
+        }
+
+    # 有磁盘代理：先创建本地备份，上传由本服务自行完成，避免依赖代理注册时机
     new_backup = await manager.async_create_backup(
-        agent_ids=[local_agent_id],
+        agent_ids=[local_agent.agent_id],
         include_addons=None,
         include_all_addons=False,
         include_database=True,
@@ -121,7 +160,6 @@ async def _async_create_service(call) -> dict:
     )
     slug = new_backup.backup_job_id
 
-    local_agent = manager.local_backup_agents[local_agent_id]
     local_path = local_agent.get_backup_path(slug)
     meta: AgentBackup | None = None
     with suppress(Exception):
@@ -129,7 +167,6 @@ async def _async_create_service(call) -> dict:
     if meta is None:
         meta = _fallback_meta(slug)
 
-    agent = QiniuBackupAgent(hass, data, entry.entry_id)
     await agent.async_upload_backup(
         open_stream=lambda: async_stream_file(hass, local_path),
         backup=meta,

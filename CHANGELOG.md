@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 2026.12.16
+
+> 版本号规则：`年.月.日.当日序号`（4 段）。前三段取发版当天日期，末位是当天第几个版本，逐次 +1；次日重新从 1 开始。
+
+### 2026.12.16.1 修复 cloud_backup.create 因本地备份代理为空而崩溃
+
+- 现象：调用 `cloud_backup.create` 抛 `RuntimeError: coroutine raised StopIteration`，源头是 `__init__.py` 的 `next(iter(manager.local_backup_agents))`。
+- 根因：`local_backup_agents` 只收 `LocalBackupAgent` 子类。HA OS / Supervised 下 `backup` 集成不注册本地代理（`backup/backup.py` 里 `is_hassio()` 为真时直接返回空列表），磁盘副本由 `hassio` 的 `SupervisorBackupAgent` 管理，而它只是普通 `BackupAgent`，于是该字典恒为空。只有 Core / Container 部署才有 `CoreLocalBackupAgent`。
+- 新增 `backup.pick_local_agent(manager)`：先取 `local_backup_agents`，为空时回退到 `backup_agents` 里的 `backup` / `hassio` 代理，都没有返回 `None`。
+- `_async_create_service` 改为两条路径：有可读磁盘文件（带 `get_backup_path` 的 `LocalBackupAgent`）时保持原逻辑（本地创建 → 读文件 → 上传 → 按 `delete` 删本地）；否则直接把七牛代理作为 `agent_ids`，由 HA 生成备份流交给本代理上传，不落本地文件，也不再假定存在本地路径。
+- 代理尚未注册时抛出可读错误，而不是让 `BackupManager` 抛底层 `BackupManagerError`。
+- `QiniuBackupAgent.async_delete_local` 同样改走 `pick_local_agent`，没有可用代理时只打 warning，不再 `StopIteration`。
+- 改动前提交：`bb07ecf`。
+
 ## 2026.12.8
 
 > 版本号规则：`年.月.日.当日序号`（4 段）。前三段取发版当天日期，末位是当天第几个版本，逐次 +1；次日重新从 1 开始。

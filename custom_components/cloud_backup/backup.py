@@ -38,6 +38,27 @@ LOGGER = logging.getLogger(__package__)
 _CHUNK_SIZE = 1024 * 1024
 
 
+# 本机磁盘备份代理所属的集成域（Core 为 backup，HA OS 为 hassio）
+LOCAL_AGENT_DOMAINS = ("backup", "hassio")
+
+
+def pick_local_agent(manager: Any) -> BackupAgent | None:
+    """返回本机磁盘上的备份代理，没有则返回 None。
+
+    Core / Container 部署由 ``backup`` 集成提供 ``CoreLocalBackupAgent``；
+    HA OS / Supervised 下 core 不注册本地代理（``local_backup_agents`` 为空），
+    磁盘副本改由 Supervisor 的 ``hassio`` 代理管理。后者不是
+    ``LocalBackupAgent``，没有 ``get_backup_path``，调用方需自行判断。
+    """
+    local_agents = getattr(manager, "local_backup_agents", None) or {}
+    for agent in local_agents.values():
+        return agent
+    for agent in (getattr(manager, "backup_agents", None) or {}).values():
+        if getattr(agent, "domain", "") in LOCAL_AGENT_DOMAINS:
+            return agent
+    return None
+
+
 async def async_get_backup_agents(hass: HomeAssistant) -> list[BackupAgent]:
     """返回七牛云备份代理（仅在配置条目已加载时）。"""
     entries = hass.config_entries.async_loaded_entries(DOMAIN)
@@ -163,11 +184,18 @@ class QiniuBackupAgent(BackupAgent):
         )
 
     async def async_delete_local(self, backup_id: str) -> None:
-        """仅删除本地备份文件，保留云端副本。"""
+        """仅删除本机备份副本，保留云端副本。"""
         try:
-            manager = self._hass.data[DATA_MANAGER]
-            local_id = next(iter(manager.local_backup_agents))
-            await manager.local_backup_agents[local_id].async_delete_backup(backup_id)
+            manager = self._hass.data.get(DATA_MANAGER)
+            if manager is None:
+                return
+            local_agent = pick_local_agent(manager)
+            if local_agent is None:
+                LOGGER.warning(
+                    "没有可用的本地备份代理，跳过删除本地副本 (%s)", backup_id
+                )
+                return
+            await local_agent.async_delete_backup(backup_id)
             with suppress(Exception):
                 # 同步 BackupManager 的已知备份集合，避免 UI 残留
                 manager.known_backups.remove(backup_id)

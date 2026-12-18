@@ -17,9 +17,11 @@ import re
 import time
 import urllib.request
 from logging import getLogger
+from urllib.parse import quote
 
 import qiniu
 from homeassistant.const import __version__ as current_version
+from homeassistant.util import dt as dt_util
 from homeassistant.util.json import load_json
 
 LOGGER = getLogger(__package__)
@@ -62,6 +64,12 @@ def strip_date_prefix(name: str) -> str:
     return _DATE_PREFIX_RE.sub("", name)
 
 
+def date_from_key(key: str) -> str:
+    """从文件名里取出 YYYY-MM-DD，取不到返回 unknown。"""
+    match = _ISO_DATE_RE.search(key.rsplit("/", 1)[-1])
+    return match.group(0) if match else "unknown"
+
+
 def is_current_key(prefix: str, key: str) -> bool:
     """判断 key 是否属于当前布局（实例目录下直接一级的 .tar）。"""
     if not key.startswith(prefix) or not key.endswith(".tar"):
@@ -96,6 +104,8 @@ class Qiniu:
         self.ha_version = current_version
         # 单实例目录：HomeAssistant/<UUID>/
         self.prefix = f"{PREFIX_ROOT}/{self.instance_uuid}/"
+        # 下载域名（首次使用时从七牛空间域名接口获取并缓存）
+        self._domain: str = ""
 
     def validate(self) -> bool:
         """验证密钥与 bucket 是否可用（列举前缀下的对象）。"""
@@ -121,6 +131,20 @@ class Qiniu:
                 name_date = candidate
         return f"{self.prefix}{name_date}_{backup_id}.tar"
 
+    def key_for_backup(self, backup) -> str:
+        """按「HA版本_年-月-日_时.分_秒+微秒.tar」构造对象 key。
+
+        例：``2026.12.2_2026-12-18_17.04_14929592.tar``
+        date 不可解析时退回 ``<版本>_<今天>_<backup_id>.tar``。
+        """
+        version = backup.homeassistant_version or self.ha_version
+        try:
+            date = dt_util.parse_datetime(backup.date, raise_on_error=True)
+            stamp = date.strftime("%Y-%m-%d_%H.%M_%S%f")
+        except Exception:  # noqa: BLE001 - date 为 unknown 等异常值
+            stamp = f"{self._today()}_{backup.backup_id}"
+        return f"{self.prefix}{version}_{stamp}.tar"
+
     def upload_data(self, key: str, data: bytes) -> str:
         """上传内存中的字节数据（用于备份元数据）。"""
         token = self.auth.upload_token(self.bucket_name, key, 3600)
@@ -135,9 +159,9 @@ class Qiniu:
         if info.status_code != 200:
             raise RuntimeError(f"七牛云删除失败: {info}")
 
-    def list_keys(self, prefix: str | None = None) -> list[str]:
-        """列出实例目录（含历史版本子目录）下的所有对象 key。"""
-        keys: list[str] = []
+    def list_objects(self, prefix: str | None = None) -> list[dict]:
+        """列出实例目录下的对象，返回 key 与实际大小（fsize）。"""
+        items: list[dict] = []
         marker: str | None = None
         list_prefix = self.prefix if prefix is None else prefix
         while True:
@@ -148,23 +172,83 @@ class Qiniu:
                 LOGGER.warning("列举七牛云对象失败: %s", info)
                 break
             for item in ret.get("items", []):
-                keys.append(item["key"])
+                items.append(
+                    {"key": item["key"], "size": int(item.get("fsize") or 0)}
+                )
             marker = ret.get("marker")
             if not marker:
                 break
-        return keys
+        return items
+
+    def list_keys(self, prefix: str | None = None) -> list[str]:
+        """列出实例目录（含历史版本子目录）下的所有对象 key。"""
+        return [item["key"] for item in self.list_objects(prefix)]
+
+    def stat_size(self, key: str) -> int:
+        """返回对象字节数，取不到时返回 0。"""
+        try:
+            ret, info = self.bucket.stat(self.bucket_name, key)
+            if info.status_code == 200 and ret:
+                return int(ret.get("fsize") or 0)
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("读取对象大小失败 (%s): %s", key, err)
+        return 0
+
+    def _download_domain(self) -> str:
+        """返回空间绑定的下载域名，自动从七牛获取并缓存。
+
+        旧实现写死 ``<bucket>.qiniudn.com``，那是早已停用的默认域名，
+        新空间会直接 404，表现为备份列表里大小恒为 0、日期为 unknown。
+        """
+        if self._domain:
+            return self._domain
+
+        domain = ""
+        try:
+            ret, info = self.bucket.bucket_domain(self.bucket_name)
+            if info.status_code == 200 and isinstance(ret, list):
+                names = [d for d in ret if isinstance(d, str) and d]
+                # 优先用自定义域名；七牛自带测试域名只有 30 天有效期
+                stable = [
+                    d
+                    for d in names
+                    if "clouddn.com" not in d and "qiniudn.com" not in d
+                ]
+                if stable or names:
+                    domain = (stable or names)[0]
+        except Exception as err:  # noqa: BLE001
+            LOGGER.warning("获取七牛空间域名失败: %s", err)
+
+        if not domain:
+            LOGGER.warning(
+                "七牛空间 %s 没有可用下载域名，回退 %s.qiniudn.com",
+                self.bucket_name,
+                self.bucket_name,
+            )
+            domain = f"{self.bucket_name}.qiniudn.com"
+
+        self._domain = domain
+        return domain
 
     def _private_url(self, key: str) -> str:
-        base_url = f"https://{self.bucket_name}.qiniudn.com/{key}"
-        return self.auth.private_download_url(base_url, expires=3600)
+        """返回私有下载链接。
+
+        固定用 http：空间绑定的自定义域名只开了 http，没有证书，
+        发 https 请求只会超时/握手失败，没必要先试一遍。
+        """
+        base = f"http://{self._download_domain()}/{quote(key, safe='/')}"
+        return self.auth.private_download_url(base, expires=3600)
 
     def download(self, key: str, localfile: str) -> None:
-        """下载对象到本地文件。"""
+        """下载对象到本地文件（父目录不存在时自动创建）。"""
+        parent = os.path.dirname(localfile)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         urllib.request.urlretrieve(self._private_url(key), localfile)
 
     def download_data(self, key: str) -> bytes:
         """下载对象为字节数据（用于读取备份元数据）。"""
-        with urllib.request.urlopen(self._private_url(key)) as resp:
+        with urllib.request.urlopen(self._private_url(key), timeout=30) as resp:
             return resp.read()
 
     def upload_backup_with_meta(

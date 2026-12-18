@@ -137,14 +137,19 @@ async def _async_create_service(call) -> dict:
         except Exception as err:  # noqa: BLE001
             raise HomeAssistantError(f"创建云备份失败：{err}") from err
         slug = new_backup.backup_job_id
-        date: str | None = None
+        backup: AgentBackup | None = None
         with suppress(Exception):
-            date = ((await agent.async_get_backup(slug)).date or "")[:10] or None
+            backup = await agent.async_get_backup(slug)
+        key = (
+            agent.qiniu.key_for_backup(backup)
+            if backup is not None
+            else agent.qiniu.key_for(slug)
+        )
         return {
             "backup_id": slug,
             "uploaded": True,
             "delete_local": False,
-            "key": agent.qiniu.key_for(slug, date=date),
+            "key": key,
         }
 
     # 有磁盘代理：先创建本地备份，上传由本服务自行完成，避免依赖代理注册时机
@@ -179,5 +184,5 @@ async def _async_create_service(call) -> dict:
         "backup_id": slug,
         "uploaded": True,
         "delete_local": delete_local,
-        "key": agent.qiniu.key_for(slug, date=(meta.date or "")[:10] or None),
+        "key": agent.qiniu.key_for_backup(meta),
     }

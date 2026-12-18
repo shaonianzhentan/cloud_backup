@@ -10,9 +10,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import tarfile
+import tempfile
+import urllib.request
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -32,18 +35,38 @@ DATA_PANEL = f"{DOMAIN}_panel"
 
 PANEL_JS_URL = "/api/cloud_backup/panel.js"
 
-# 临时目录（位于 /config 下，用于存放下载的备份包）
-TMP_DIR_NAME = ".cloud_backup_tmp"
+# 集成版本号，用于给模块 URL 加查询参数：每次发版 URL 都变，浏览器就不会吃旧缓存
+VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text("utf-8"))["version"]
+MODULE_URL = f"{PANEL_JS_URL}?v={VERSION}"
+
+# 临时目录名（挂在系统临时目录下，只放下载的备份包，不落在 /config 内）
+TMP_DIR_NAME = "cloud_backup"
+
+# 旧版本把下载包放在 /config 下，启动时清理一次，之后不再使用
+LEGACY_TMP_DIR_NAME = ".cloud_backup_tmp"
+
+
+def _tmp_dir() -> Path:
+    """返回存放下载备份包的系统临时目录（如 /tmp/cloud_backup）。"""
+    return Path(tempfile.gettempdir()) / TMP_DIR_NAME
 
 # 顶层备份包中 Home Assistant 配置归档的文件名关键字
 INNER_ARCHIVE_KEYWORD = "homeassistant"
+
+# 内层归档里 /config 的挂载前缀：data/xxx 对应 /config/xxx
+CONFIG_ROOT = "data/"
 
 _CHUNK_SIZE = 1024 * 1024
 
 
 def _get_agent(hass: HomeAssistant) -> QiniuBackupAgent:
-    """从已加载的配置条目构造七牛云备份代理。"""
-    entries = hass.config_entries.async_loaded_entries(DOMAIN)
+    """从配置条目构造七牛云备份代理。
+
+    不能用 ``async_loaded_entries``：面板是在 ``async_setup_entry`` 里注册的，
+    那一刻条目仍处于 SETUP_IN_PROGRESS，加载完成后才算 loaded，
+    启动后紧接着的请求会误判成「未配置」。
+    """
+    entries = hass.config_entries.async_entries(DOMAIN)
     if not entries:
         raise RuntimeError("cloud_backup 未配置")
     entry = entries[0]
@@ -140,7 +163,11 @@ def _extract_files(tar_path: str, wanted: set[str], target_dir: str, task: dict)
                 name = _clean_member_name(member.name)
                 if not name:
                     continue
-                dest = Path(target_dir) / name
+                # 归档内层以 data/ 代表 /config，落盘前必须剥掉，否则会写到 /config/data 下
+                rel = name[len(CONFIG_ROOT):] if name.startswith(CONFIG_ROOT) else name
+                if not rel:
+                    continue
+                dest = Path(target_dir) / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 src = inner.extractfile(member)
                 if src is None:
@@ -149,9 +176,32 @@ def _extract_files(tar_path: str, wanted: set[str], target_dir: str, task: dict)
                     shutil.copyfileobj(src, fh, _CHUNK_SIZE)
                 done += 1
                 restored += 1
-                task["message"] = f"正在还原 {name}"
+                task["message"] = f"正在还原 {rel}"
                 task["progress"] = int(done / total * 100) if total else 100
     return restored
+
+
+def _download_with_progress(
+    qiniu, key: str, path: str, task: dict[str, Any], total: int
+) -> None:
+    """流式下载备份并回写进度（在 executor 线程里执行）。"""
+    url = qiniu._private_url(key)
+    done = 0
+    with urllib.request.urlopen(url, timeout=60) as resp, open(path, "wb") as fh:
+        while True:
+            chunk = resp.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            fh.write(chunk)
+            done += len(chunk)
+            if total:
+                task["progress"] = min(99, int(done * 100 / total))
+                task["message"] = (
+                    f"正在下载备份 {done / 1048576:.1f} MB / {total / 1048576:.1f} MB"
+                )
+            else:
+                task["message"] = f"正在下载备份 {done / 1048576:.1f} MB"
+    task["progress"] = 100
 
 
 async def _async_prepare_backup(
@@ -172,13 +222,22 @@ async def _async_prepare_backup(
             task["message"] = "该备份为加密备份，暂不支持选择性还原，请使用整包还原"
             return
 
-        tmp_dir = Path(hass.config.path(TMP_DIR_NAME))
-        # 同一时间只保留一份下载的备份
+        tmp_dir = _tmp_dir()
+        # 同一时间只保留一份下载的备份；清空后必须重建目录，
+        # 否则后续下载会因目录不存在直接 FileNotFoundError
         await hass.async_add_executor_job(shutil.rmtree, str(tmp_dir), True)
+        await hass.async_add_executor_job(
+            lambda: tmp_dir.mkdir(parents=True, exist_ok=True)
+        )
+        LOGGER.info("下载备份到临时目录: %s", tmp_dir)
 
         tar_path = tmp_dir / f"{backup_id}.tar"
+        total = await hass.async_add_executor_job(agent._qiniu.stat_size, key)
         task["message"] = "正在从七牛云下载备份（请耐心等待）..."
-        await hass.async_add_executor_job(agent._qiniu.download, key, str(tar_path))
+        task["progress"] = 0
+        await hass.async_add_executor_job(
+            _download_with_progress, agent._qiniu, key, str(tar_path), task, total
+        )
         task["tar_path"] = str(tar_path)
 
         task["message"] = "正在读取备份内容..."
@@ -197,9 +256,8 @@ async def _async_restore_files(
     task: dict[str, Any],
     backup_id: str,
     files: list[str],
-    target: str,
 ) -> None:
-    """按勾选还原文件到 /config 下的目标目录。"""
+    """按勾选还原文件到 /config（备份内层 data/ 对应 /config）。"""
     try:
         prepared = next(
             (
@@ -215,22 +273,16 @@ async def _async_restore_files(
         if not tar_path or not Path(tar_path).exists():
             raise RuntimeError("备份未下载或临时文件已清理，请重新点击「选择还原」")
 
-        # 目标目录安全校验：仅允许 /config 内
-        config_dir = Path(hass.config.config_dir)
-        target_rel = _clean_member_name(target or "")
-        target_dir = (config_dir / target_rel) if target_rel else config_dir
-        resolved = target_dir.resolve()
-        if resolved != config_dir and config_dir not in resolved.parents:
-            raise RuntimeError("还原目标目录必须在 /config 内")
+        config_dir = Path(hass.config.config_dir).resolve()
 
         task["message"] = "准备还原文件..."
         count = await hass.async_add_executor_job(
-            _extract_files, tar_path, set(files), str(resolved), task
+            _extract_files, tar_path, set(files), str(config_dir), task
         )
         task["progress"] = 100
         task["status"] = "done"
-        task["message"] = f"已还原 {count} 个文件到 {resolved}"
-        task["result"] = {"restored": count, "target": str(resolved)}
+        task["message"] = f"已还原 {count} 个文件到 {config_dir}"
+        task["result"] = {"restored": count, "target": str(config_dir)}
     except Exception as err:  # noqa: BLE001
         LOGGER.exception("还原文件失败")
         task["status"] = "error"
@@ -306,12 +358,13 @@ class CloudBackupPanelJSView(HomeAssistantView):
         """缓存 panel.js 内容，避免在事件循环里读文件。"""
         self._text = text
 
-    async def get(self, request: web.Request) -> web.Response:
+    async def get(self, request: web.Request, **kwargs: Any) -> web.Response:
         """返回 panel.js。"""
         return web.Response(
             text=self._text,
             content_type="text/javascript",
             charset="utf-8",
+            headers={"Cache-Control": "no-cache, must-revalidate"},
         )
 
 
@@ -321,7 +374,7 @@ class CloudBackupInfoView(_BaseView):
     url = "/api/cloud_backup/info"
     name = "api:cloud_backup:info"
 
-    async def get(self, request: web.Request) -> web.Response:
+    async def get(self, request: web.Request, **kwargs: Any) -> web.Response:
         """返回实例 UUID、对象前缀与 HA 版本。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
@@ -336,6 +389,8 @@ class CloudBackupInfoView(_BaseView):
                 "prefix": agent.qiniu.prefix,
                 "ha_version": agent.qiniu.ha_version,
                 "bucket": agent.qiniu.bucket_name,
+                # 配置目录取 HA 运行时值，前端不要写死路径
+                "config_dir": hass.config.config_dir,
             }
         )
 
@@ -346,7 +401,7 @@ class CloudBackupListView(_BaseView):
     url = "/api/cloud_backup/list"
     name = "api:cloud_backup:list"
 
-    async def get(self, request: web.Request) -> web.Response:
+    async def get(self, request: web.Request, **kwargs: Any) -> web.Response:
         """返回云备份清单。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
@@ -361,6 +416,7 @@ class CloudBackupListView(_BaseView):
             {
                 "backup_id": b.backup_id,
                 "name": b.name,
+                "filename": agent.filename_for(b.backup_id),
                 "date": b.date,
                 "size": b.size,
                 "protected": b.protected,
@@ -379,7 +435,7 @@ class CloudBackupPrepareView(_BaseView):
     url = "/api/cloud_backup/prepare"
     name = "api:cloud_backup:prepare"
 
-    async def post(self, request: web.Request) -> web.Response:
+    async def post(self, request: web.Request, **kwargs: Any) -> web.Response:
         """创建下载解析任务。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
@@ -401,7 +457,7 @@ class CloudBackupTaskView(_BaseView):
     url = "/api/cloud_backup/task/{task_id}"
     name = "api:cloud_backup:task"
 
-    async def get(self, request: web.Request) -> web.Response:
+    async def get(self, request: web.Request, **kwargs: Any) -> web.Response:
         """返回任务状态。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
@@ -432,7 +488,7 @@ class CloudBackupRestoreView(_BaseView):
     url = "/api/cloud_backup/restore"
     name = "api:cloud_backup:restore"
 
-    async def post(self, request: web.Request) -> web.Response:
+    async def post(self, request: web.Request, **kwargs: Any) -> web.Response:
         """创建还原任务。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
@@ -440,14 +496,13 @@ class CloudBackupRestoreView(_BaseView):
         body = await self._json_body(request)
         backup_id = body.get("backup_id")
         files = body.get("files")
-        target = body.get("target") or ""
         if not backup_id or not isinstance(files, list) or not files:
             return self.json(
                 {"error": "缺少 backup_id 或未选择任何文件"}, HTTPStatus.BAD_REQUEST
             )
         task = _new_task(hass, "restore", backup_id, "准备还原...")
         hass.async_create_task(
-            _async_restore_files(hass, task, backup_id, [str(f) for f in files], target)
+            _async_restore_files(hass, task, backup_id, [str(f) for f in files])
         )
         return self.json({"task_id": task["id"]})
 
@@ -458,7 +513,7 @@ class CloudBackupRestoreFullView(_BaseView):
     url = "/api/cloud_backup/restore_full"
     name = "api:cloud_backup:restore_full"
 
-    async def post(self, request: web.Request) -> web.Response:
+    async def post(self, request: web.Request, **kwargs: Any) -> web.Response:
         """启动整包还原。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
@@ -481,7 +536,7 @@ class CloudBackupDeleteView(_BaseView):
     url = "/api/cloud_backup/delete"
     name = "api:cloud_backup:delete"
 
-    async def post(self, request: web.Request) -> web.Response:
+    async def post(self, request: web.Request, **kwargs: Any) -> web.Response:
         """删除云端备份。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
@@ -505,13 +560,13 @@ class CloudBackupCleanupView(_BaseView):
     url = "/api/cloud_backup/cleanup"
     name = "api:cloud_backup:cleanup"
 
-    async def post(self, request: web.Request) -> web.Response:
+    async def post(self, request: web.Request, **kwargs: Any) -> web.Response:
         """清理临时文件。"""
         hass: HomeAssistant = request.app["hass"]
         if not _is_admin(hass, request):
             return self._deny("需要管理员权限", HTTPStatus.FORBIDDEN)
-        tmp_dir = hass.config.path(TMP_DIR_NAME)
-        await hass.async_add_executor_job(shutil.rmtree, tmp_dir, True)
+        tmp_dir = _tmp_dir()
+        await hass.async_add_executor_job(shutil.rmtree, str(tmp_dir), True)
         _tasks(hass).clear()
         return self.json({"cleaned": True})
 
@@ -525,9 +580,10 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
     """注册侧边栏面板与接口。"""
     hass.data[DATA_PANEL] = {"tasks": {}}
 
-    # 清理上次运行遗留的临时文件
+    # 清理上次运行遗留的临时文件；顺带删掉旧版本放在 /config 下的下载目录
+    await hass.async_add_executor_job(shutil.rmtree, str(_tmp_dir()), True)
     await hass.async_add_executor_job(
-        shutil.rmtree, hass.config.path(TMP_DIR_NAME), True
+        shutil.rmtree, hass.config.path(LEGACY_TMP_DIR_NAME), True
     )
 
     # 面板 JS 只在启动时读一次，接口直接返回内存里的字符串
@@ -547,7 +603,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
         hass,
         frontend_url_path=DOMAIN,
         webcomponent_name="cloud_backup-panel",
-        module_url=PANEL_JS_URL,
+        module_url=MODULE_URL,
         require_admin=True,
         sidebar_title="云备份",
         sidebar_icon="mdi:cloud-clock",

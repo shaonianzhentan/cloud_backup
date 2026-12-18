@@ -326,15 +326,6 @@ const STYLES = `
 .hint { font-size: 12.5px; line-height: 1.6; color: var(--secondary-text-color, #727272); margin-top: 10px; }
 
 /* ---------- 文件树 ---------- */
-.select-all {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  margin: 4px 0 10px;
-  font-size: 13.5px;
-  color: var(--primary-text-color, #212121);
-  cursor: pointer;
-}
 #treeBox {
   overflow: auto;
   max-height: calc(100vh - 320px);
@@ -345,13 +336,12 @@ const STYLES = `
   font-size: 13.5px;
   box-sizing: border-box;
 }
-#treeBox details { margin-left: 16px; }
-#treeBox > details { margin-left: 0; }
 #treeBox summary {
-  display: flex;
+  display: grid;
+  grid-template-columns: 16px 16px 1fr;
   align-items: center;
   gap: 6px;
-  padding: 5px 0;
+  padding: 3px 0;
   cursor: pointer;
   list-style: none;
   color: var(--primary-text-color, #212121);
@@ -359,10 +349,11 @@ const STYLES = `
 #treeBox summary::-webkit-details-marker { display: none; }
 #treeBox summary svg { fill: currentColor; opacity: 0.6; }
 .file-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 16px 16px 1fr auto;
   align-items: center;
-  gap: 8px;
-  padding: 4px 0 4px 18px;
+  gap: 6px;
+  padding: 3px 0;
   border-radius: 4px;
   cursor: pointer;
 }
@@ -417,12 +408,19 @@ class CloudBackupPanel extends HTMLElement {
       if (btn) this.handleAction(btn.dataset);
     });
     this.shadowRoot.addEventListener("change", (e) => this.handleChange(e));
-    // 记录还原目标输入，避免面板重绘时丢掉用户输入
-    this.shadowRoot.addEventListener("input", (e) => {
-      if (this._modal && e.target && e.target.id === "target") {
-        this._modal.target = e.target.value;
-      }
-    });
+    // 文件夹行的复选框在 <summary> 里：只阻止这次 click 冒泡到 summary，
+    // 避免顺带折叠目录；不要 preventDefault/手动取反——浏览器的勾选在
+    // click 派发前就已经切换好了，勾选逻辑统一由随后的 change 事件处理。
+    this.shadowRoot.addEventListener(
+      "click",
+      (e) => {
+        const t = e.target;
+        if (t instanceof HTMLInputElement && t.dataset.dir !== undefined) {
+          e.stopPropagation();
+        }
+      },
+      true
+    );
   }
 
   set hass(hass) {
@@ -487,6 +485,11 @@ class CloudBackupPanel extends HTMLElement {
     </header>`;
   }
 
+  /** 配置目录由后端按 hass.config.config_dir 下发，前端不写死路径。 */
+  _configDir() {
+    return (this._info && this._info.config_dir) || "HA 配置目录";
+  }
+
   renderInstance() {
     if (!this._info || !this._info.prefix) return "";
     const total = (this._backups || []).reduce((s, b) => s + (b.size || 0), 0);
@@ -524,7 +527,7 @@ class CloudBackupPanel extends HTMLElement {
         ].filter(Boolean);
         return `<div class="row">
           <div class="main">
-            <div class="name" title="${escAttr(b.name)}">${esc(b.name)}</div>
+            <div class="name" title="${escAttr(b.filename || b.name)}">${esc(b.filename || b.name)}</div>
             <div class="meta">${parts.join('<span class="sep">·</span>')}</div>
           </div>
           <div class="ops">
@@ -571,14 +574,6 @@ class CloudBackupPanel extends HTMLElement {
   handleChange(e) {
     const t = e.target;
     if (!this._modal || !this._modal.checked) return;
-    if (t.id === "selectAll") {
-      this.shadowRoot.querySelectorAll("input[data-file]").forEach((cb) => {
-        cb.checked = t.checked;
-        if (t.checked) this._modal.checked.add(cb.dataset.path);
-        else this._modal.checked.delete(cb.dataset.path);
-      });
-      return;
-    }
     if (t.dataset.dir !== undefined) {
       const prefix = t.dataset.dir + "/";
       this.shadowRoot.querySelectorAll("input[data-file]").forEach((cb) => {
@@ -588,12 +583,27 @@ class CloudBackupPanel extends HTMLElement {
           else this._modal.checked.delete(cb.dataset.path);
         }
       });
+      this.syncTreeChecks();
       return;
     }
     if (t.dataset.file !== undefined) {
       if (t.checked) this._modal.checked.add(t.dataset.path);
       else this._modal.checked.delete(t.dataset.path);
+      this.syncTreeChecks();
     }
+  }
+
+  /** 按子文件勾选情况回算每个目录（含 data 根）的状态：全中勾选、部分半选、全空取消。 */
+  syncTreeChecks() {
+    const files = [...this.shadowRoot.querySelectorAll("input[data-file]")];
+    if (!files.length) return;
+    this.shadowRoot.querySelectorAll("input[data-dir]").forEach((dir) => {
+      const prefix = dir.dataset.dir + "/";
+      const sub = files.filter((f) => f.dataset.path.startsWith(prefix));
+      const on = sub.filter((f) => f.checked).length;
+      dir.checked = sub.length > 0 && on === sub.length;
+      dir.indeterminate = on > 0 && on < sub.length;
+    });
   }
 
   // ---------- 备份操作 ----------
@@ -638,7 +648,7 @@ class CloudBackupPanel extends HTMLElement {
 
   async selectRestore(id) {
     clearInterval(this._pollTimer);
-    this._modal = { backupId: id, phase: "prepare", tree: null, checked: new Set(), target: "", task: null };
+    this._modal = { backupId: id, phase: "prepare", tree: null, checked: new Set(), task: null };
     this.renderModal();
     const data = await this.api("/prepare", { method: "POST", body: JSON.stringify({ backup_id: id }) });
     if (data.error) {
@@ -700,9 +710,6 @@ class CloudBackupPanel extends HTMLElement {
   async startRestore() {
     const m = this._modal;
     if (!m) return;
-    const input = this.shadowRoot.getElementById("target");
-    const target = input ? input.value.trim() : (m.target || "");
-    m.target = target;
     if (!m.checked.size) {
       alert("请先勾选要还原的文件或文件夹");
       return;
@@ -712,7 +719,7 @@ class CloudBackupPanel extends HTMLElement {
     this.renderModal();
     const data = await this.api("/restore", {
       method: "POST",
-      body: JSON.stringify({ backup_id: m.backupId, files: Array.from(m.checked), target: target }),
+      body: JSON.stringify({ backup_id: m.backupId, files: Array.from(m.checked) }),
     });
     if (data.error) {
       m.phase = "error";
@@ -749,12 +756,10 @@ class CloudBackupPanel extends HTMLElement {
       body = `<div class="note">${esc(m.note)}</div>`;
       foot = `<button class="btn" data-action="close-modal">关闭</button>`;
     } else if (m.phase === "select") {
-      body = `<label class="select-all"><input type="checkbox" id="selectAll"> 全选</label>
-        <div id="treeBox">${this.renderTree()}</div>
-        <div class="hint">目标目录仅限 /config 内；同名文件将被直接覆盖。完成后可点击右上角扫帚图标清理临时文件释放空间。</div>`;
-      foot = `<span class="field-label">还原到</span>
-        <input class="field" id="target" placeholder="/config 下的子目录，留空为 /config" value="${escAttr(m.target)}">
-        <button class="btn neutral" data-action="close-modal">取消</button>
+      body = `<div id="treeBox">
+          ${this.renderTree()}</div>
+        <div class="hint">勾选的文件会还原到 ${esc(this._configDir())} 下对应位置，同名文件将被直接覆盖。完成后可点击右上角扫帚图标清理临时文件释放空间。</div>`;
+      foot = `<button class="btn neutral" data-action="close-modal">取消</button>
         <button class="btn" data-action="do-restore">开始还原</button>`;
     } else if (m.phase === "done") {
       body = `<div class="note">${esc(m.result ? m.result.message : "还原完成")}</div>`;
@@ -774,10 +779,13 @@ class CloudBackupPanel extends HTMLElement {
   }
 
   renderTree() {
-    const files = (this._modal.tree || []).filter((f) => !f.is_dir && f.name);
+    // 备份内层归档顶层就是 data（即 /config），所以直接以 data 为根展示，勾 data 等于整个 /config
+    const files = (this._modal.tree || [])
+      .filter((f) => !f.is_dir && f.name)
+      .map((f) => ({ raw: f.name, path: f.name, size: f.size }));
     const root = { dirs: {}, files: [] };
     files.forEach((f) => {
-      const parts = f.name.split("/");
+      const parts = f.path.split("/");
       let node = root;
       for (let i = 0; i < parts.length - 1; i++) {
         const name = parts[i];
@@ -786,18 +794,19 @@ class CloudBackupPanel extends HTMLElement {
       }
       node.files.push(f);
     });
+    const INDENT = 14;
     const renderNode = (node, prefix, depth) => {
       let html = "";
+      const pad = `padding-left:${depth * INDENT}px`;
       Object.keys(node.dirs).sort().forEach((name) => {
         const full = prefix ? prefix + "/" + name : name;
-        html += `<details${depth === 0 ? " open" : ""}><summary>${icon("folder", 16)}${esc(name)}/</summary>
-          <label class="file-row"><input type="checkbox" data-dir="${escAttr(full)}"><span class="fname">（整个目录）</span></label>
+        html += `<details${depth === 0 ? " open" : ""}><summary style="${pad}"><input type="checkbox" data-dir="${escAttr(full)}">${icon("folder", 16)}<span class="dname">${esc(name)}/</span></summary>
           ${renderNode(node.dirs[name], full, depth + 1)}</details>`;
       });
-      node.files.sort((a, b) => (a.name < b.name ? -1 : 1)).forEach((f) => {
-        const checked = this._modal.checked.has(f.name) ? " checked" : "";
-        html += `<label class="file-row"><input type="checkbox" data-file data-path="${escAttr(f.name)}"${checked}>
-          <span class="fname">${esc(f.name.split("/").pop())}</span><span class="fsize">${fmtSize(f.size)}</span></label>`;
+      node.files.sort((a, b) => (a.path < b.path ? -1 : 1)).forEach((f) => {
+        const checked = this._modal.checked.has(f.raw) ? " checked" : "";
+        html += `<label class="file-row" style="${pad}"><input type="checkbox" data-file data-path="${escAttr(f.raw)}"${checked}>
+          <span></span><span class="fname">${esc(f.path.split("/").pop())}</span><span class="fsize">${fmtSize(f.size)}</span></label>`;
       });
       return html;
     };
@@ -806,4 +815,7 @@ class CloudBackupPanel extends HTMLElement {
   }
 }
 
-customElements.define("cloud_backup-panel", CloudBackupPanel);
+// 模块可能因 URL 变化被再次加载（旧模块已定义过），重复 define 会抛错，这里做幂等
+if (!customElements.get("cloud_backup-panel")) {
+  customElements.define("cloud_backup-panel", CloudBackupPanel);
+}

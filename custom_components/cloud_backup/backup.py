@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
@@ -29,7 +30,13 @@ from .const import (
     DATA_BACKUP_AGENT_LISTENERS,
     DOMAIN,
 )
-from .qiniu import Qiniu, is_current_key, match_key, strip_date_prefix
+from .qiniu import (
+    Qiniu,
+    date_from_key,
+    is_current_key,
+    match_key,
+    strip_date_prefix,
+)
 from .runtime import record_result
 
 LOGGER = logging.getLogger(__package__)
@@ -116,6 +123,8 @@ class QiniuBackupAgent(BackupAgent):
         super().__init__()
         self._hass = hass
         self.unique_id = unique_id
+        # backup_id → 对象 key 缓存（新文件名不含 ID，定位靠读 .meta）
+        self._key_cache: dict[str, str] = {}
         self._qiniu = Qiniu(
             hass,
             data[CONF_ACCESS_KEY],
@@ -148,7 +157,12 @@ class QiniuBackupAgent(BackupAgent):
         try:
             handle = await self._hass.async_add_executor_job(open, tmp_path, "wb")
             try:
-                stream = await open_stream()
+                # HA 传进来的 open_stream 是 async 函数（要 await 才拿到流），
+                # 而本集成自己传的 async_stream_file 是异步生成器（直接就是流），
+                # 两种都要能吃。
+                stream = open_stream()
+                if inspect.isawaitable(stream):
+                    stream = await stream
                 async for chunk in stream:
                     await self._hass.async_add_executor_job(handle.write, chunk)
                     uploaded += len(chunk)
@@ -157,13 +171,14 @@ class QiniuBackupAgent(BackupAgent):
             finally:
                 await self._hass.async_add_executor_job(handle.close)
 
-            key = self._qiniu.key_for(backup.backup_id, date=backup.date)
+            key = self._qiniu.key_for_backup(backup)
             await self._hass.async_add_executor_job(
                 self._qiniu.upload_backup_with_meta,
                 str(tmp_path),
                 backup.as_dict(),
                 key,
             )
+            self._key_cache[backup.backup_id] = key
         except Exception as err:  # noqa: BLE001
             # 记录失败，让传感器能反映最近一次上传结果
             record_result(self._hass, False, str(err), backup.backup_id)
@@ -172,13 +187,14 @@ class QiniuBackupAgent(BackupAgent):
             with suppress(OSError):
                 tmp_path.unlink()
 
+        filename = key.rsplit("/", 1)[-1]
         record_result(
-            self._hass, True, f"备份「{backup.name}」已上传到七牛云", backup.backup_id
+            self._hass, True, f"备份 {filename} 已上传到七牛云", backup.backup_id
         )
 
         pn_create(
             self._hass,
-            f"备份「{backup.name}」已完成，文件已成功上传到七牛云。",
+            f"备份 {filename} 已完成，文件已成功上传到七牛云。",
             title="云备份成功",
             notification_id=f"{DOMAIN}.{backup.backup_id}",
         )
@@ -205,13 +221,33 @@ class QiniuBackupAgent(BackupAgent):
     async def _resolve_key(self, backup_id: str) -> str | None:
         """由 backup_id 反查云端对象 key。
 
-        只认当前布局：``HomeAssistant/<UUID>/2026-12-05_<id>.tar``。
+        新文件名（版本_日期_时分_秒微秒.tar）不含 ID，先按旧命名直接匹配，
+        匹配不到再逐个读 .meta 比对 backup_id。
         """
+        cached = self._key_cache.get(backup_id)
+        if cached:
+            return cached
+
         keys = await self._hass.async_add_executor_job(self._qiniu.list_keys)
         prefix = self._qiniu.prefix
-        return match_key(
-            [key for key in keys if is_current_key(prefix, key)], backup_id
-        )
+        candidates = [key for key in keys if is_current_key(prefix, key)]
+
+        quick = match_key(candidates, backup_id)
+        if quick:
+            self._key_cache[backup_id] = quick
+            return quick
+
+        for key in candidates:
+            try:
+                raw = await self._hass.async_add_executor_job(
+                    self._qiniu.download_data, key + ".meta"
+                )
+                if json.loads(raw.decode("utf-8")).get("backup_id") == backup_id:
+                    self._key_cache[backup_id] = key
+                    return key
+            except Exception as err:  # noqa: BLE001
+                LOGGER.debug("读取元数据跳过 %s: %s", key, err)
+        return None
 
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
         """从七牛云删除备份（同时删除元数据对象）。"""
@@ -228,39 +264,53 @@ class QiniuBackupAgent(BackupAgent):
 
     async def async_list_backups(self, **kwargs: Any) -> list[AgentBackup]:
         """列举本实例目录下的备份。"""
-        keys = await self._hass.async_add_executor_job(self._qiniu.list_keys)
+        objects = await self._hass.async_add_executor_job(
+            self._qiniu.list_objects
+        )
         prefix = self._qiniu.prefix
         backups: list[AgentBackup] = []
-        for key in keys:
+        for item in objects:
             # 旧布局（版本号子目录、unknown 目录）不再列出
-            if not is_current_key(prefix, key):
+            if not is_current_key(prefix, item["key"]):
                 continue
-            backups.append(await self._build_backup(key))
+            backup = await self._build_backup(item["key"], item["size"])
+            self._key_cache[backup.backup_id] = item["key"]
+            backups.append(backup)
         return backups
+
+    def filename_for(self, backup_id: str) -> str | None:
+        """返回备份在云端的实际文件名（给面板展示）。"""
+        key = self._key_cache.get(backup_id)
+        return key.rsplit("/", 1)[-1] if key else None
 
     async def async_get_backup(
         self, backup_id: str, **kwargs: Any
     ) -> AgentBackup:
         """根据 backup_id 返回单个备份。"""
-        for backup in await self.async_list_backups():
-            if backup.backup_id == backup_id:
-                return backup
-        raise BackupNotFound(f"云端未找到备份: {backup_id}")
+        key = await self._resolve_key(backup_id)
+        if key is None:
+            raise BackupNotFound(f"云端未找到备份: {backup_id}")
+        size = await self._hass.async_add_executor_job(self._qiniu.stat_size, key)
+        return await self._build_backup(key, size)
 
-    async def _build_backup(self, key: str) -> AgentBackup:
-        """由元数据对象构造 AgentBackup，缺失时回退为最小信息。"""
+    async def _build_backup(self, key: str, size: int = 0) -> AgentBackup:
+        """由元数据对象构造 AgentBackup，缺失时回退为最小信息。
+
+        回退时大小用对象列表里的实际 fsize、日期从 key 前缀解析，
+        避免元数据读不到时整个列表显示 0 B / unknown。
+        """
         try:
             raw = await self._hass.async_add_executor_job(
                 self._qiniu.download_data, key + ".meta"
             )
             return AgentBackup.from_dict(json.loads(raw.decode("utf-8")))
         except Exception as err:  # noqa: BLE001
-            LOGGER.debug("读取备份元数据失败，使用占位信息: %s", err)
+            LOGGER.warning("读取备份元数据失败，使用对象信息兜底 (%s): %s", key, err)
             base = key.rsplit("/", 1)[-1].removesuffix(".tar")
             return AgentBackup(
                 addons=[],
-                backup_id=strip_date_prefix(base),
-                date="unknown",
+                backup_id=base,
+                date=date_from_key(key),
                 database_included=False,
                 extra_metadata={},
                 folders=[],
@@ -268,7 +318,7 @@ class QiniuBackupAgent(BackupAgent):
                 homeassistant_version=None,
                 name=base,
                 protected=False,
-                size=0,
+                size=size,
             )
 
     async def async_download_backup(
